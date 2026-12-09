@@ -1,0 +1,133 @@
+name: OCI A1 Sniper
+
+# Safe for public repos:
+#  - every account-specific value is a SECRET (secrets are masked in logs, vars are not)
+#  - no pull_request trigger, so forks can never get the secrets
+#  - the script redacts OCIDs / IPs / emails from everything it prints
+#
+# Scheduling notes (read before debugging "it doesn't run every 15 minutes"):
+#  - `schedule` only fires from the copy of this file on the DEFAULT branch.
+#  - GitHub cron is best-effort: runs often start 5-30 min late and can be skipped
+#    under load, especially at the top of the hour.
+#  - GitHub disables scheduled workflows after 60 days without repository activity,
+#    and schedules are off by default on forks (Actions tab -> enable).
+#  - Each run is sized to finish inside the 15-minute window (RUN_MINUTES=12 by
+#    default) so runs don't pile up behind the concurrency lock.
+#  - Self-chaining (last step) starts the next run as soon as one finishes, so
+#    attempts continue back-to-back even when GitHub's cron is late or silent.
+#    While chaining, scheduled runs usually show as "cancelled" - that's expected.
+
+on:
+  schedule:
+    # Every 15 minutes, offset from :00/:15/:30/:45 - GitHub drops/delays most
+    # scheduled runs at those peak minutes.
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: check credentials/config only, never launch"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write # lets the job disable this workflow after success and queue the next run
+
+# One run at a time. A run that triggers while another is active waits (never two
+# launches in parallel); GitHub keeps at most one waiting run and drops older ones.
+concurrency:
+  group: oci-sniper
+  cancel-in-progress: false
+
+jobs:
+  snipe:
+    runs-on: ubuntu-latest
+    # RUN_MINUTES (12) + up to LAUNCH_WAIT_SECONDS (10 min) after a successful launch + setup.
+    timeout-minutes: 25
+    steps:
+      - name: Run context
+        run: |
+          echo "event=${{ github.event_name }} run_id=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+          echo "ref=${{ github.ref }} default_branch=${{ github.event.repository.default_branch }}"
+          echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "schedule='${{ github.event.schedule }}' (GitHub may start scheduled runs late)"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Try to launch instance
+        id: snipe
+        env:
+          # --- secrets (account specific, never visible in logs) ---
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
+          OCI_IMAGE_OCID: ${{ secrets.OCI_IMAGE_OCID }}
+          OCI_AVAILABILITY_DOMAIN: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          # --- optional tuning (not secret, visible in logs) ---
+          OCI_REGION: ${{ vars.OCI_REGION }}
+          SHAPE: ${{ vars.SHAPE }}
+          SHAPE_CONFIGS: ${{ vars.SHAPE_CONFIGS }}
+          BOOT_VOLUME_GB: ${{ vars.BOOT_VOLUME_GB }}
+          DISPLAY_NAME: ${{ vars.DISPLAY_NAME }}
+          OS_NAME: ${{ vars.OS_NAME }}
+          OS_VERSION: ${{ vars.OS_VERSION }}
+          RUN_MINUTES: ${{ vars.RUN_MINUTES }}
+          RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
+          ALLOW_NON_HOME_REGION: ${{ vars.ALLOW_NON_HOME_REGION }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        run: python oracle_sniper.py
+
+      - name: Disable this workflow (instance obtained)
+        if: steps.snipe.outputs.done == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "Result: ${{ steps.snipe.outputs.result }} - disabling the schedule so no further launches are attempted."
+          gh workflow disable oci-sniper.yml --repo "${{ github.repository }}"
+
+      # Self-chaining: when this run ends without an instance (and without a config
+      # error), queue the next run right away instead of waiting for GitHub's cron.
+      # The concurrency group above makes the new run wait until this one has fully
+      # finished, so there is never more than one run active and one waiting.
+      # Stops automatically on: success, auth/config/limit errors, dry runs, timeouts,
+      # cancellation, or when the repository variable CHAIN_RUNS is set to 'false'.
+      # The cron schedule stays as a backstop if the chain ever breaks.
+      - name: Queue the next run (self-chaining)
+        if: >-
+          success()
+          && vars.CHAIN_RUNS != 'false'
+          && inputs.dry_run != true
+          && (steps.snipe.outputs.result == 'no_capacity' || steps.snipe.outputs.result == 'transient_error')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref_name }}
+        run: |
+          for i in 1 2 3; do
+            if gh workflow run oci-sniper.yml --repo "${{ github.repository }}" --ref "$REF"; then
+              echo "Next run queued (result was '${{ steps.snipe.outputs.result }}'). Set repo variable CHAIN_RUNS=false to stop chaining."
+              exit 0
+            fi
+            echo "Dispatch attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          echo "::warning::Could not queue the next run; the cron schedule will pick it up."
